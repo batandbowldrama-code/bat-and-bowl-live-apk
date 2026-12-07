@@ -36,6 +36,7 @@ class LiveStreamActivity : AppCompatActivity(), ConnectChecker, SurfaceHolder.Ca
     private lateinit var rtmpCamera2: RtmpCamera2
     private lateinit var statusText: TextView
 
+    private val mainHandler = Handler(Looper.getMainLooper())
     private var activeStreamKey: String = ""
     private var streamDestinationUrl: String = ""
     private var overlayUrl: String = ""
@@ -73,8 +74,15 @@ class LiveStreamActivity : AppCompatActivity(), ConnectChecker, SurfaceHolder.Ca
         }
         streamDestinationUrl = buildYouTubeStreamUrl(activeStreamKey, useRtmps = false)
 
-        overlayUrl = intent.getStringExtra("OVERLAY_URL")
+        val baseOverlayUrl = intent.getStringExtra("OVERLAY_URL")
             ?: "https://billowing-sun-eabf.batandbowldrama.workers.dev/?overlay=1&match=BBDLIVE"
+        overlayUrl = if (baseOverlayUrl.contains("overlay=1")) {
+            baseOverlayUrl
+        } else if (baseOverlayUrl.contains("?")) {
+            "$baseOverlayUrl&overlay=1"
+        } else {
+            "$baseOverlayUrl?overlay=1"
+        }
 
         val rootLayout = FrameLayout(this).apply {
             setBackgroundColor(Color.BLACK)
@@ -89,7 +97,7 @@ class LiveStreamActivity : AppCompatActivity(), ConnectChecker, SurfaceHolder.Ca
         }
         rootLayout.addView(openGlView)
 
-        // 2. Middle Layer: Transparent WebView showing only the scorebug overlay
+        // 2. Middle Layer: Transparent WebView showing only the scoreboard overlay
         overlayWebView = WebView(this).apply {
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
@@ -104,48 +112,7 @@ class LiveStreamActivity : AppCompatActivity(), ConnectChecker, SurfaceHolder.Ca
             webViewClient = object : WebViewClient() {
                 override fun onPageFinished(view: WebView?, url: String?) {
                     super.onPageFinished(view, url)
-                    view?.evaluateJavascript(
-                        """
-                        (function() {
-                            document.documentElement.style.setProperty('background', 'transparent', 'important');
-                            document.body.style.setProperty('background', 'transparent', 'important');
-
-                            var overlayEl = document.querySelector('#overlayPreview, #scorebug, .scorebug-overlay, .overlay-stage, [data-overlay="true"]');
-                            if (overlayEl) {
-                                document.body.innerHTML = '';
-                                overlayEl.style.position = 'fixed';
-                                overlayEl.style.left = '0';
-                                overlayEl.style.right = '0';
-                                overlayEl.style.bottom = '24px';
-                                overlayEl.style.background = 'transparent';
-                                overlayEl.style.zIndex = '9999';
-                                document.body.appendChild(overlayEl);
-                                return;
-                            }
-
-                            var hideSelectors = [
-                                'header', 'nav', 'footer',
-                                '.top-bar', '.bottom-nav', '.nav-tabs', '.tab-bar',
-                                '.overlay-controls', '.design-picker', '.stream-settings'
-                            ];
-                            hideSelectors.forEach(function(sel) {
-                                document.querySelectorAll(sel).forEach(function(el) {
-                                    el.style.setProperty('display', 'none', 'important');
-                                });
-                            });
-
-                            document.querySelectorAll('div, section, main').forEach(function(el) {
-                                var txt = (el.innerText || '');
-                                if (txt.indexOf('LIVE OVERLAY DESIGN') !== -1 || txt.indexOf('YOUTUBE LIVE STREAM') !== -1) {
-                                    if (!txt.match(/\d+\s*-\s*\d+/)) {
-                                        el.style.setProperty('display', 'none', 'important');
-                                    }
-                                }
-                            });
-                        })();
-                        """.trimIndent(),
-                        null
-                    )
+                    runOverlayCleanupRepeatedly(view)
                 }
             }
             loadUrl(overlayUrl)
@@ -227,6 +194,80 @@ class LiveStreamActivity : AppCompatActivity(), ConnectChecker, SurfaceHolder.Ca
         }
     }
 
+    private fun runOverlayCleanupRepeatedly(view: WebView?) {
+        val js = """
+            (function() {
+                document.documentElement.style.setProperty('background', 'transparent', 'important');
+                document.documentElement.style.setProperty('background-color', 'transparent', 'important');
+                document.body.style.setProperty('background', 'transparent', 'important');
+                document.body.style.setProperty('background-color', 'transparent', 'important');
+                document.body.style.setProperty('overflow', 'hidden', 'important');
+
+                var scoreboard = document.querySelector(
+                    '#overlayPreview, #scorebug, #scoreboard, .scorebug, .scoreboard, .overlay-preview, .live-overlay, [data-overlay="true"]'
+                );
+
+                if (!scoreboard) {
+                    var candidates = Array.from(document.querySelectorAll('div, section'));
+                    scoreboard = candidates.find(function(el) {
+                        var t = (el.innerText || '').trim();
+                        return t.length > 0 && t.length < 320 && /\d+\s*-\s*\d+/.test(t) &&
+                            t.indexOf('LIVE OVERLAY DESIGN') === -1 &&
+                            t.indexOf('Scorer') === -1;
+                    }) || null;
+                }
+
+                if (scoreboard) {
+                    var keepSet = new Set();
+                    var cur = scoreboard;
+                    while (cur && cur !== document.body && cur !== document.documentElement) {
+                        keepSet.add(cur);
+                        cur = cur.parentElement;
+                    }
+
+                    Array.from(document.body.children).forEach(function(child) {
+                        if (!keepSet.has(child)) {
+                            child.style.setProperty('display', 'none', 'important');
+                        }
+                    });
+
+                    cur = scoreboard;
+                    while (cur && cur !== document.body && cur !== document.documentElement) {
+                        cur.style.setProperty('background', 'transparent', 'important');
+                        cur.style.setProperty('background-color', 'transparent', 'important');
+                        cur.style.setProperty('box-shadow', 'none', 'important');
+                        cur.style.setProperty('border', 'none', 'important');
+                        var parent = cur.parentElement;
+                        if (parent) {
+                            Array.from(parent.children).forEach(function(sibling) {
+                                if (sibling !== cur) {
+                                    sibling.style.setProperty('display', 'none', 'important');
+                                }
+                            });
+                        }
+                        cur = parent;
+                    }
+
+                    scoreboard.style.setProperty('position', 'fixed', 'important');
+                    scoreboard.style.setProperty('left', '50%', 'important');
+                    scoreboard.style.setProperty('bottom', '28px', 'important');
+                    scoreboard.style.setProperty('transform', 'translateX(-50%)', 'important');
+                    scoreboard.style.setProperty('z-index', '99999', 'important');
+                }
+            })();
+        """.trimIndent()
+
+        val delays = listOf(0L, 400L, 1000L, 2000L, 3500L)
+        delays.forEach { delay ->
+            mainHandler.postDelayed({
+                try {
+                    view?.evaluateJavascript(js, null)
+                } catch (_: Exception) {
+                }
+            }, delay)
+        }
+    }
+
     private fun buildYouTubeStreamUrl(rawValue: String?, useRtmps: Boolean): String {
         val cleaned = rawValue?.trim().orEmpty()
         if (cleaned.isEmpty()) return ""
@@ -295,7 +336,7 @@ class LiveStreamActivity : AppCompatActivity(), ConnectChecker, SurfaceHolder.Ca
             rtmpCamera2.startPreview()
         }
 
-        Handler(Looper.getMainLooper()).postDelayed({
+        mainHandler.postDelayed({
             if (isSurfaceReady && streamDestinationUrl.isNotEmpty() && !rtmpCamera2.isStreaming) {
                 statusText.text = "● CONNECTING..."
                 rtmpCamera2.startStream(streamDestinationUrl)
@@ -304,6 +345,7 @@ class LiveStreamActivity : AppCompatActivity(), ConnectChecker, SurfaceHolder.Ca
     }
 
     private fun stopAndClose() {
+        mainHandler.removeCallbacksAndMessages(null)
         try {
             if (rtmpCamera2.isStreaming) rtmpCamera2.stopStream()
             if (rtmpCamera2.isOnPreview) rtmpCamera2.stopPreview()
@@ -313,6 +355,7 @@ class LiveStreamActivity : AppCompatActivity(), ConnectChecker, SurfaceHolder.Ca
     }
 
     override fun onDestroy() {
+        mainHandler.removeCallbacksAndMessages(null)
         super.onDestroy()
         overlayWebView.destroy()
     }
