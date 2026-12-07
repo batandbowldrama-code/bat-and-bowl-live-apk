@@ -5,6 +5,8 @@ import android.annotation.SuppressLint
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.view.Gravity
 import android.view.SurfaceHolder
 import android.view.View
@@ -23,7 +25,7 @@ import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import com.pedro.common.ConnectChecker
-import com.pedro.encoder.input.gl.render.filters.ViewFilterRender
+import com.pedro.encoder.input.video.CameraHelper
 import com.pedro.library.rtmp.RtmpCamera2
 import com.pedro.library.view.OpenGlView
 
@@ -60,9 +62,6 @@ class LiveStreamActivity : AppCompatActivity(), ConnectChecker, SurfaceHolder.Ca
             ?: intent.getStringExtra("streamKey")
             ?: intent.getStringExtra("rtmpsUrl")
             ?: intent.getStringExtra("key")
-            ?: intent.getStringExtra("YOUTUBE_KEY")
-            ?: intent.data?.getQueryParameter("key")
-            ?: intent.data?.getQueryParameter("streamKey")
             ?: ""
 
         if (rawIncoming.isNotBlank()) {
@@ -72,16 +71,10 @@ class LiveStreamActivity : AppCompatActivity(), ConnectChecker, SurfaceHolder.Ca
         activeStreamKey = rawIncoming.trim().ifEmpty {
             prefs.getString(KEY_SAVED_STREAM, DEFAULT_FALLBACK_KEY).orEmpty()
         }
-        streamDestinationUrl = buildYouTubeStreamUrl(activeStreamKey, useRtmps = true)
+        streamDestinationUrl = buildYouTubeStreamUrl(activeStreamKey, useRtmps = false)
 
         overlayUrl = intent.getStringExtra("OVERLAY_URL")
             ?: "https://billowing-sun-eabf.batandbowldrama.workers.dev/?overlay=1&match=BBDLIVE"
-
-        Toast.makeText(
-            this,
-            "LiveStreamActivity started -> ${streamDestinationUrl.take(44)}",
-            Toast.LENGTH_LONG
-        ).show()
 
         val rootLayout = FrameLayout(this).apply {
             setBackgroundColor(Color.BLACK)
@@ -96,7 +89,7 @@ class LiveStreamActivity : AppCompatActivity(), ConnectChecker, SurfaceHolder.Ca
         }
         rootLayout.addView(openGlView)
 
-        // 2. Middle Layer: Transparent WebView for live scorebug overlay
+        // 2. Middle Layer: Transparent WebView for live scorebug overlay only
         overlayWebView = WebView(this).apply {
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
@@ -112,8 +105,15 @@ class LiveStreamActivity : AppCompatActivity(), ConnectChecker, SurfaceHolder.Ca
                 override fun onPageFinished(view: WebView?, url: String?) {
                     super.onPageFinished(view, url)
                     view?.evaluateJavascript(
-                        "document.documentElement.style.background='transparent';" +
-                            "document.body.style.background='transparent';",
+                        """
+                        (function() {
+                            document.documentElement.style.background = 'transparent';
+                            document.body.style.background = 'transparent';
+                            var style = document.createElement('style');
+                            style.innerHTML = 'html, body { background: transparent !important; overflow: hidden !important; } header, nav, .tabs, .card, .controls { background: transparent !important; }';
+                            document.head.appendChild(style);
+                        })();
+                        """.trimIndent(),
                         null
                     )
                 }
@@ -122,7 +122,7 @@ class LiveStreamActivity : AppCompatActivity(), ConnectChecker, SurfaceHolder.Ca
         }
         rootLayout.addView(overlayWebView)
 
-        // 3. Top Layer: Live status & camera controls (FLIP / END LIVE) with status bar inset padding
+        // 3. Top Layer: Live status & camera controls
         val topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -138,12 +138,7 @@ class LiveStreamActivity : AppCompatActivity(), ConnectChecker, SurfaceHolder.Ca
             val insets = windowInsets.getInsets(
                 WindowInsetsCompat.Type.statusBars() or WindowInsetsCompat.Type.displayCutout()
             )
-            view.setPadding(
-                24 + insets.left,
-                20 + insets.top,
-                28 + insets.right,
-                16
-            )
+            view.setPadding(24 + insets.left, 20 + insets.top, 28 + insets.right, 16)
             windowInsets
         }
 
@@ -162,11 +157,7 @@ class LiveStreamActivity : AppCompatActivity(), ConnectChecker, SurfaceHolder.Ca
                 try {
                     rtmpCamera2.switchCamera()
                 } catch (e: Exception) {
-                    Toast.makeText(
-                        this@LiveStreamActivity,
-                        "Switch failed: ${e.message}",
-                        Toast.LENGTH_SHORT
-                    ).show()
+                    Toast.makeText(this@LiveStreamActivity, "Switch failed: ${e.message}", Toast.LENGTH_SHORT).show()
                 }
             }
         }
@@ -240,9 +231,7 @@ class LiveStreamActivity : AppCompatActivity(), ConnectChecker, SurfaceHolder.Ca
         }
     }
 
-    override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
-        // Surface dimensions managed by OpenGlView
-    }
+    override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {}
 
     override fun surfaceDestroyed(holder: SurfaceHolder) {
         isSurfaceReady = false
@@ -257,39 +246,28 @@ class LiveStreamActivity : AppCompatActivity(), ConnectChecker, SurfaceHolder.Ca
         val width = 1280
         val height = 720
         val bitrate = 2000 * 1024
-        val rotation = 0 // Landscape stream
+        val rotation = CameraHelper.getCameraOrientation(this)
 
         val audioOk = rtmpCamera2.prepareAudio(128 * 1024, 44100, false)
         val videoOk = rtmpCamera2.prepareVideo(width, height, 30, bitrate, rotation)
 
         if (!audioOk || !videoOk) {
-            val msg = "Encoder init failed (audio=$audioOk, video=$videoOk)"
             statusText.text = "● ENCODER ERR"
-            Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+            Toast.makeText(this, "Encoder init failed (audio=$audioOk, video=$videoOk)", Toast.LENGTH_LONG).show()
             return
         }
 
-        try {
-            if (!rtmpCamera2.isOnPreview) {
-                rtmpCamera2.startPreview()
+        if (!rtmpCamera2.isOnPreview) {
+            rtmpCamera2.startPreview()
+        }
+
+        // Wait 600ms so OpenGlView EGL context and Camera2 frames start flowing before opening RTMP
+        Handler(Looper.getMainLooper()).postDelayed({
+            if (isSurfaceReady && streamDestinationUrl.isNotEmpty() && !rtmpCamera2.isStreaming) {
+                statusText.text = "● CONNECTING..."
+                rtmpCamera2.startStream(streamDestinationUrl)
             }
-        } catch (e: Exception) {
-            Toast.makeText(this, "Preview error: ${e.message}", Toast.LENGTH_LONG).show()
-        }
-
-        try {
-            val viewFilter = ViewFilterRender()
-            rtmpCamera2.glInterface.setFilter(viewFilter)
-        } catch (_: Exception) {
-        }
-
-        if (streamDestinationUrl.isNotEmpty() && !rtmpCamera2.isStreaming) {
-            statusText.text = "● CONNECTING..."
-            rtmpCamera2.startStream(streamDestinationUrl)
-        } else if (streamDestinationUrl.isEmpty()) {
-            statusText.text = "● NO KEY"
-            Toast.makeText(this, "Missing YouTube Stream Key", Toast.LENGTH_LONG).show()
-        }
+        }, 600L)
     }
 
     private fun stopAndClose() {
@@ -306,41 +284,30 @@ class LiveStreamActivity : AppCompatActivity(), ConnectChecker, SurfaceHolder.Ca
         overlayWebView.destroy()
     }
 
-    // --- ConnectChecker callbacks ---
     override fun onConnectionStarted(url: String) {
-        runOnUiThread {
-            statusText.text = "● CONNECTING..."
-        }
+        runOnUiThread { statusText.text = "● CONNECTING..." }
     }
 
     override fun onConnectionSuccess() {
         runOnUiThread {
             statusText.text = "● LIVE ON YOUTUBE"
             statusText.setTextColor(Color.parseColor("#FF5252"))
-            Toast.makeText(this, "Connected to YouTube Live!", Toast.LENGTH_SHORT).show()
         }
     }
 
     override fun onConnectionFailed(reason: String) {
         runOnUiThread {
-            if (!triedPlainRtmpFallback && streamDestinationUrl.startsWith("rtmps://")) {
+            if (!triedPlainRtmpFallback && streamDestinationUrl.startsWith("rtmp://")) {
                 triedPlainRtmpFallback = true
-                streamDestinationUrl = buildYouTubeStreamUrl(activeStreamKey, useRtmps = false)
-                statusText.text = "● RETRYING RTMP..."
-                Toast.makeText(
-                    this,
-                    "RTMPS failed ($reason). Retrying RTMP...",
-                    Toast.LENGTH_LONG
-                ).show()
+                streamDestinationUrl = buildYouTubeStreamUrl(activeStreamKey, useRtmps = true)
+                statusText.text = "● RETRYING RTMPS..."
                 try {
                     rtmpCamera2.stopStream()
                     rtmpCamera2.startStream(streamDestinationUrl)
-                } catch (e: Exception) {
-                    statusText.text = "● FAILED: ${e.message}"
+                } catch (_: Exception) {
                 }
                 return@runOnUiThread
             }
-
             statusText.text = "● FAILED: $reason"
             Toast.makeText(this, "Stream failed: $reason", Toast.LENGTH_LONG).show()
             try {
@@ -353,9 +320,7 @@ class LiveStreamActivity : AppCompatActivity(), ConnectChecker, SurfaceHolder.Ca
     override fun onNewBitrate(bitrate: Long) {}
 
     override fun onDisconnect() {
-        runOnUiThread {
-            statusText.text = "● DISCONNECTED"
-        }
+        runOnUiThread { statusText.text = "● DISCONNECTED" }
     }
 
     override fun onAuthError() {
