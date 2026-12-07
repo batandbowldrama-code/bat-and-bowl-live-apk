@@ -21,7 +21,7 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import com.pedro.common.ConnectChecker
-import com.pedro.encoder.input.gl.render.filters.AndroidObjectFilterRender
+import com.pedro.encoder.input.gl.render.filters.ViewFilterRender
 import com.pedro.library.rtmp.RtmpCamera2
 import com.pedro.library.view.OpenGlView
 
@@ -205,13 +205,10 @@ class LiveStreamActivity : AppCompatActivity(), ConnectChecker, SurfaceHolder.Ca
 
             // Composite the transparent WebView overlay onto the outbound RTMP stream frames
             try {
-                val viewFilter = AndroidObjectFilterRender()
-                rtmpCamera2.glInterface.setFilter(viewFilter)
-                viewFilter.setView(overlayWebView)
-            } catch (_: Exception) {
-                // Keep camera preview and RTMP stream running even if GL view filter skips
-            }
-
+    val viewFilter = ViewFilterRender()
+    rtmpCamera2.glInterface.setFilter(viewFilter)
+} catch (_: Exception) {
+}
             if (rtmpsUrl.isNotEmpty() && !rtmpCamera2.isStreaming) {
                 statusText.text = "● CONNECTING..."
                 rtmpCamera2.startStream(rtmpsUrl)
