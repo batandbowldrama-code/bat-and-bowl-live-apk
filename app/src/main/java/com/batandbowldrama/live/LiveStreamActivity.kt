@@ -20,6 +20,8 @@ import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import com.pedro.common.ConnectChecker
 import com.pedro.encoder.input.gl.render.filters.ViewFilterRender
 import com.pedro.library.rtmp.RtmpCamera2
@@ -32,12 +34,13 @@ class LiveStreamActivity : AppCompatActivity(), ConnectChecker, SurfaceHolder.Ca
     private lateinit var rtmpCamera2: RtmpCamera2
     private lateinit var statusText: TextView
 
-    private var rtmpsUrl: String = ""
+    private var streamDestinationUrl: String = ""
     private var overlayUrl: String = ""
     private var isSurfaceReady = false
 
     companion object {
         private const val REQ_PERMISSIONS = 101
+        private const val YOUTUBE_RTMPS_BASE = "rtmps://a.rtmp.youtube.com/live2/"
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -45,7 +48,11 @@ class LiveStreamActivity : AppCompatActivity(), ConnectChecker, SurfaceHolder.Ca
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
-        rtmpsUrl = intent.getStringExtra("RTMPS_URL") ?: ""
+        val rawDestination = intent.getStringExtra("RTMPS_URL")
+            ?: intent.getStringExtra("STREAM_KEY")
+            ?: ""
+        streamDestinationUrl = buildYouTubeStreamUrl(rawDestination)
+
         overlayUrl = intent.getStringExtra("OVERLAY_URL")
             ?: "https://billowing-sun-eabf.batandbowldrama.workers.dev/?overlay=1&match=BBDLIVE"
 
@@ -77,10 +84,9 @@ class LiveStreamActivity : AppCompatActivity(), ConnectChecker, SurfaceHolder.Ca
             webViewClient = object : WebViewClient() {
                 override fun onPageFinished(view: WebView?, url: String?) {
                     super.onPageFinished(view, url)
-                    // Force transparent document background in case CSS defaults to opaque
                     view?.evaluateJavascript(
                         "document.documentElement.style.background='transparent';" +
-                        "document.body.style.background='transparent';",
+                            "document.body.style.background='transparent';",
                         null
                     )
                 }
@@ -93,12 +99,25 @@ class LiveStreamActivity : AppCompatActivity(), ConnectChecker, SurfaceHolder.Ca
         val topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(24, 16, 24, 16)
+            setPadding(24, 24, 28, 16)
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.WRAP_CONTENT,
                 FrameLayout.LayoutParams.WRAP_CONTENT,
                 Gravity.TOP or Gravity.END
             )
+        }
+
+        ViewCompat.setOnApplyWindowInsetsListener(topBar) { view, windowInsets ->
+            val insets = windowInsets.getInsets(
+                WindowInsetsCompat.Type.statusBars() or WindowInsetsCompat.Type.displayCutout()
+            )
+            view.setPadding(
+                24 + insets.left,
+                20 + insets.top,
+                28 + insets.right,
+                16
+            )
+            windowInsets
         }
 
         statusText = TextView(this).apply {
@@ -116,7 +135,11 @@ class LiveStreamActivity : AppCompatActivity(), ConnectChecker, SurfaceHolder.Ca
                 try {
                     rtmpCamera2.switchCamera()
                 } catch (e: Exception) {
-                    Toast.makeText(this@LiveStreamActivity, "Switch failed: ${e.message}", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(
+                        this@LiveStreamActivity,
+                        "Switch failed: ${e.message}",
+                        Toast.LENGTH_SHORT
+                    ).show()
                 }
             }
         }
@@ -152,9 +175,23 @@ class LiveStreamActivity : AppCompatActivity(), ConnectChecker, SurfaceHolder.Ca
         }
     }
 
+    private fun buildYouTubeStreamUrl(rawValue: String?): String {
+        val cleaned = rawValue?.trim().orEmpty()
+        if (cleaned.isEmpty()) return ""
+        if (cleaned.startsWith("rtmp://", ignoreCase = true) ||
+            cleaned.startsWith("rtmps://", ignoreCase = true)
+        ) {
+            return cleaned
+        }
+        val normalizedKey = cleaned.trimStart('/')
+        return "$YOUTUBE_RTMPS_BASE$normalizedKey"
+    }
+
     private fun hasPermissions(): Boolean {
-        return ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED &&
-               ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        return ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) ==
+            PackageManager.PERMISSION_GRANTED &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
     }
 
     override fun onRequestPermissionsResult(
@@ -203,15 +240,17 @@ class LiveStreamActivity : AppCompatActivity(), ConnectChecker, SurfaceHolder.Ca
                 rtmpCamera2.startPreview()
             }
 
-            // Composite the transparent WebView overlay onto the outbound RTMP stream frames
             try {
-    val viewFilter = ViewFilterRender()
-    rtmpCamera2.glInterface.setFilter(viewFilter)
-} catch (_: Exception) {
-}
-            if (rtmpsUrl.isNotEmpty() && !rtmpCamera2.isStreaming) {
+                val viewFilter = ViewFilterRender()
+                rtmpCamera2.glInterface.setFilter(viewFilter)
+            } catch (_: Exception) {
+            }
+
+            if (streamDestinationUrl.isNotEmpty() && !rtmpCamera2.isStreaming) {
                 statusText.text = "● CONNECTING..."
-                rtmpCamera2.startStream(rtmpsUrl)
+                rtmpCamera2.startStream(streamDestinationUrl)
+            } else if (streamDestinationUrl.isEmpty()) {
+                Toast.makeText(this, "Missing YouTube Stream Key", Toast.LENGTH_LONG).show()
             }
         } else {
             Toast.makeText(this, "Hardware encoder init failed", Toast.LENGTH_LONG).show()
