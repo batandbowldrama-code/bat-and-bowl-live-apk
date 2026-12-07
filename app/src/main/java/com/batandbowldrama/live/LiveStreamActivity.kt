@@ -89,7 +89,7 @@ class LiveStreamActivity : AppCompatActivity(), ConnectChecker, SurfaceHolder.Ca
         }
         rootLayout.addView(openGlView)
 
-        // 2. Middle Layer: Transparent WebView for live scorebug overlay only
+        // 2. Middle Layer: Transparent WebView showing only the scorebug overlay
         overlayWebView = WebView(this).apply {
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
@@ -107,11 +107,41 @@ class LiveStreamActivity : AppCompatActivity(), ConnectChecker, SurfaceHolder.Ca
                     view?.evaluateJavascript(
                         """
                         (function() {
-                            document.documentElement.style.background = 'transparent';
-                            document.body.style.background = 'transparent';
-                            var style = document.createElement('style');
-                            style.innerHTML = 'html, body { background: transparent !important; overflow: hidden !important; } header, nav, .tabs, .card, .controls { background: transparent !important; }';
-                            document.head.appendChild(style);
+                            document.documentElement.style.setProperty('background', 'transparent', 'important');
+                            document.body.style.setProperty('background', 'transparent', 'important');
+
+                            var overlayEl = document.querySelector('#overlayPreview, #scorebug, .scorebug-overlay, .overlay-stage, [data-overlay="true"]');
+                            if (overlayEl) {
+                                document.body.innerHTML = '';
+                                overlayEl.style.position = 'fixed';
+                                overlayEl.style.left = '0';
+                                overlayEl.style.right = '0';
+                                overlayEl.style.bottom = '24px';
+                                overlayEl.style.background = 'transparent';
+                                overlayEl.style.zIndex = '9999';
+                                document.body.appendChild(overlayEl);
+                                return;
+                            }
+
+                            var hideSelectors = [
+                                'header', 'nav', 'footer',
+                                '.top-bar', '.bottom-nav', '.nav-tabs', '.tab-bar',
+                                '.overlay-controls', '.design-picker', '.stream-settings'
+                            ];
+                            hideSelectors.forEach(function(sel) {
+                                document.querySelectorAll(sel).forEach(function(el) {
+                                    el.style.setProperty('display', 'none', 'important');
+                                });
+                            });
+
+                            document.querySelectorAll('div, section, main').forEach(function(el) {
+                                var txt = (el.innerText || '');
+                                if (txt.indexOf('LIVE OVERLAY DESIGN') !== -1 || txt.indexOf('YOUTUBE LIVE STREAM') !== -1) {
+                                    if (!txt.match(/\d+\s*-\s*\d+/)) {
+                                        el.style.setProperty('display', 'none', 'important');
+                                    }
+                                }
+                            });
                         })();
                         """.trimIndent(),
                         null
@@ -157,7 +187,11 @@ class LiveStreamActivity : AppCompatActivity(), ConnectChecker, SurfaceHolder.Ca
                 try {
                     rtmpCamera2.switchCamera()
                 } catch (e: Exception) {
-                    Toast.makeText(this@LiveStreamActivity, "Switch failed: ${e.message}", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(
+                        this@LiveStreamActivity,
+                        "Switch failed: ${e.message}",
+                        Toast.LENGTH_SHORT
+                    ).show()
                 }
             }
         }
@@ -261,7 +295,6 @@ class LiveStreamActivity : AppCompatActivity(), ConnectChecker, SurfaceHolder.Ca
             rtmpCamera2.startPreview()
         }
 
-        // Wait 600ms so OpenGlView EGL context and Camera2 frames start flowing before opening RTMP
         Handler(Looper.getMainLooper()).postDelayed({
             if (isSurfaceReady && streamDestinationUrl.isNotEmpty() && !rtmpCamera2.isStreaming) {
                 statusText.text = "● CONNECTING..."
