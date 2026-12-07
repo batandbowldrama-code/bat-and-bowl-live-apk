@@ -112,7 +112,7 @@ class LiveStreamActivity : AppCompatActivity(), ConnectChecker, SurfaceHolder.Ca
             webViewClient = object : WebViewClient() {
                 override fun onPageFinished(view: WebView?, url: String?) {
                     super.onPageFinished(view, url)
-                    runOverlayCleanupRepeatedly(view)
+                    installStrictOverlayMode(view)
                 }
             }
             loadUrl(overlayUrl)
@@ -194,30 +194,48 @@ class LiveStreamActivity : AppCompatActivity(), ConnectChecker, SurfaceHolder.Ca
         }
     }
 
-    private fun runOverlayCleanupRepeatedly(view: WebView?) {
+    private fun installStrictOverlayMode(view: WebView?) {
         val js = """
             (function() {
-                document.documentElement.style.setProperty('background', 'transparent', 'important');
-                document.documentElement.style.setProperty('background-color', 'transparent', 'important');
-                document.body.style.setProperty('background', 'transparent', 'important');
-                document.body.style.setProperty('background-color', 'transparent', 'important');
-                document.body.style.setProperty('overflow', 'hidden', 'important');
-
-                var scoreboard = document.querySelector(
-                    '#overlayPreview, #scorebug, #scoreboard, .scorebug, .scoreboard, .overlay-preview, .live-overlay, [data-overlay="true"]'
-                );
-
-                if (!scoreboard) {
-                    var candidates = Array.from(document.querySelectorAll('div, section'));
-                    scoreboard = candidates.find(function(el) {
-                        var t = (el.innerText || '').trim();
-                        return t.length > 0 && t.length < 320 && /\d+\s*-\s*\d+/.test(t) &&
-                            t.indexOf('LIVE OVERLAY DESIGN') === -1 &&
-                            t.indexOf('Scorer') === -1;
-                    }) || null;
+                if (window.__bbdStrictOverlayInstalled) {
+                    if (window.__bbdApplyOverlayFilter) window.__bbdApplyOverlayFilter();
+                    return;
                 }
+                window.__bbdStrictOverlayInstalled = true;
 
-                if (scoreboard) {
+                window.__bbdApplyOverlayFilter = function() {
+                    document.documentElement.style.setProperty('background', 'transparent', 'important');
+                    document.documentElement.style.setProperty('background-color', 'transparent', 'important');
+                    document.body.style.setProperty('background', 'transparent', 'important');
+                    document.body.style.setProperty('background-color', 'transparent', 'important');
+                    document.body.style.setProperty('overflow', 'hidden', 'important');
+
+                    // Hide navigation tabs / bars explicitly
+                    var tabLabels = ['Scorer', 'Overlay', 'Squad', 'Scorecard', 'Career', 'Cleap', 'Setting'];
+                    document.querySelectorAll('button, a, [role="tab"]').forEach(function(el) {
+                        var label = (el.innerText || '').trim();
+                        if (tabLabels.indexOf(label) !== -1) {
+                            var row = el.closest('nav, header, [class*="tab"], [class*="nav"]') || el;
+                            row.style.setProperty('display', 'none', 'important');
+                        }
+                    });
+
+                    var scoreboard = document.querySelector(
+                        '#overlayPreview, #scorebug, #scoreboard, .scorebug, .scoreboard, .overlay-preview, .live-overlay, [data-overlay="true"]'
+                    );
+
+                    if (!scoreboard) {
+                        var candidates = Array.from(document.querySelectorAll('div, section'));
+                        scoreboard = candidates.find(function(el) {
+                            var t = (el.innerText || '').trim();
+                            return t.length > 0 && t.length < 320 && /\d+\s*-\s*\d+/.test(t) &&
+                                t.indexOf('LIVE OVERLAY DESIGN') === -1 &&
+                                t.indexOf('Scorer') === -1;
+                        }) || null;
+                    }
+
+                    if (!scoreboard) return;
+
                     var keepSet = new Set();
                     var cur = scoreboard;
                     while (cur && cur !== document.body && cur !== document.documentElement) {
@@ -248,17 +266,26 @@ class LiveStreamActivity : AppCompatActivity(), ConnectChecker, SurfaceHolder.Ca
                         cur = parent;
                     }
 
+                    scoreboard.style.setProperty('display', 'block', 'important');
+                    scoreboard.style.setProperty('visibility', 'visible', 'important');
+                    scoreboard.style.setProperty('opacity', '1', 'important');
                     scoreboard.style.setProperty('position', 'fixed', 'important');
                     scoreboard.style.setProperty('left', '50%', 'important');
                     scoreboard.style.setProperty('bottom', '28px', 'important');
                     scoreboard.style.setProperty('transform', 'translateX(-50%)', 'important');
                     scoreboard.style.setProperty('z-index', '99999', 'important');
-                }
+                };
+
+                window.__bbdApplyOverlayFilter();
+
+                var observer = new MutationObserver(function() {
+                    window.__bbdApplyOverlayFilter();
+                });
+                observer.observe(document.body, { childList: true, subtree: true });
             })();
         """.trimIndent()
 
-        val delays = listOf(0L, 400L, 1000L, 2000L, 3500L)
-        delays.forEach { delay ->
+        listOf(0L, 500L, 1500L, 3000L).forEach { delay ->
             mainHandler.postDelayed({
                 try {
                     view?.evaluateJavascript(js, null)
