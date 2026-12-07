@@ -165,7 +165,7 @@ class LiveStreamActivity : AppCompatActivity(), ConnectChecker, SurfaceHolder.Ca
             // Burn the transparent WebView overlay onto the live YouTube stream frames
             val viewFilter = ViewFilterRender()
             rtmpCamera2.glInterface.setFilter(viewFilter)
-            viewFilter.setTargetView(overlayWebView)
+        
 
             if (rtmpsUrl.isNotEmpty() && !rtmpCamera2.isStreaming) {
                 statusText.text = "● CONNECTING..."
