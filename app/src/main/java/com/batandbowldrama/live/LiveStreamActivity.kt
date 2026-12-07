@@ -34,13 +34,19 @@ class LiveStreamActivity : AppCompatActivity(), ConnectChecker, SurfaceHolder.Ca
     private lateinit var rtmpCamera2: RtmpCamera2
     private lateinit var statusText: TextView
 
+    private var activeStreamKey: String = ""
     private var streamDestinationUrl: String = ""
     private var overlayUrl: String = ""
     private var isSurfaceReady = false
+    private var triedPlainRtmpFallback = false
 
     companion object {
         private const val REQ_PERMISSIONS = 101
+        private const val PREFS_NAME = "bbd_live_prefs"
+        private const val KEY_SAVED_STREAM = "saved_stream_key"
+        private const val DEFAULT_FALLBACK_KEY = "8r32-m172-hxcs-tu6x-44cu"
         private const val YOUTUBE_RTMPS_BASE = "rtmps://a.rtmp.youtube.com/live2/"
+        private const val YOUTUBE_RTMP_BASE = "rtmp://a.rtmp.youtube.com/live2/"
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -48,13 +54,34 @@ class LiveStreamActivity : AppCompatActivity(), ConnectChecker, SurfaceHolder.Ca
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
-        val rawDestination = intent.getStringExtra("RTMPS_URL")
+        val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+        val rawIncoming = intent.getStringExtra("RTMPS_URL")
             ?: intent.getStringExtra("STREAM_KEY")
+            ?: intent.getStringExtra("streamKey")
+            ?: intent.getStringExtra("rtmpsUrl")
+            ?: intent.getStringExtra("key")
+            ?: intent.getStringExtra("YOUTUBE_KEY")
+            ?: intent.data?.getQueryParameter("key")
+            ?: intent.data?.getQueryParameter("streamKey")
             ?: ""
-        streamDestinationUrl = buildYouTubeStreamUrl(rawDestination)
+
+        if (rawIncoming.isNotBlank()) {
+            prefs.edit().putString(KEY_SAVED_STREAM, rawIncoming.trim()).apply()
+        }
+
+        activeStreamKey = rawIncoming.trim().ifEmpty {
+            prefs.getString(KEY_SAVED_STREAM, DEFAULT_FALLBACK_KEY).orEmpty()
+        }
+        streamDestinationUrl = buildYouTubeStreamUrl(activeStreamKey, useRtmps = true)
 
         overlayUrl = intent.getStringExtra("OVERLAY_URL")
             ?: "https://billowing-sun-eabf.batandbowldrama.workers.dev/?overlay=1&match=BBDLIVE"
+
+        Toast.makeText(
+            this,
+            "LiveStreamActivity started -> ${streamDestinationUrl.take(44)}",
+            Toast.LENGTH_LONG
+        ).show()
 
         val rootLayout = FrameLayout(this).apply {
             setBackgroundColor(Color.BLACK)
@@ -95,7 +122,7 @@ class LiveStreamActivity : AppCompatActivity(), ConnectChecker, SurfaceHolder.Ca
         }
         rootLayout.addView(overlayWebView)
 
-        // 3. Top Layer: Live status & camera controls (FLIP / END LIVE)
+        // 3. Top Layer: Live status & camera controls (FLIP / END LIVE) with status bar inset padding
         val topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -175,7 +202,7 @@ class LiveStreamActivity : AppCompatActivity(), ConnectChecker, SurfaceHolder.Ca
         }
     }
 
-    private fun buildYouTubeStreamUrl(rawValue: String?): String {
+    private fun buildYouTubeStreamUrl(rawValue: String?, useRtmps: Boolean): String {
         val cleaned = rawValue?.trim().orEmpty()
         if (cleaned.isEmpty()) return ""
         if (cleaned.startsWith("rtmp://", ignoreCase = true) ||
@@ -184,7 +211,8 @@ class LiveStreamActivity : AppCompatActivity(), ConnectChecker, SurfaceHolder.Ca
             return cleaned
         }
         val normalizedKey = cleaned.trimStart('/')
-        return "$YOUTUBE_RTMPS_BASE$normalizedKey"
+        val base = if (useRtmps) YOUTUBE_RTMPS_BASE else YOUTUBE_RTMP_BASE
+        return "$base$normalizedKey"
     }
 
     private fun hasPermissions(): Boolean {
@@ -218,42 +246,49 @@ class LiveStreamActivity : AppCompatActivity(), ConnectChecker, SurfaceHolder.Ca
 
     override fun surfaceDestroyed(holder: SurfaceHolder) {
         isSurfaceReady = false
-        if (rtmpCamera2.isStreaming) {
-            rtmpCamera2.stopStream()
-        }
-        if (rtmpCamera2.isOnPreview) {
-            rtmpCamera2.stopPreview()
+        try {
+            if (rtmpCamera2.isStreaming) rtmpCamera2.stopStream()
+            if (rtmpCamera2.isOnPreview) rtmpCamera2.stopPreview()
+        } catch (_: Exception) {
         }
     }
 
     private fun startCameraAndStream() {
         val width = 1280
         val height = 720
-        val bitrate = 2500 * 1024
+        val bitrate = 2000 * 1024
         val rotation = 0 // Landscape stream
 
-        val audioOk = rtmpCamera2.prepareAudio(128 * 1024, 44100, true)
+        val audioOk = rtmpCamera2.prepareAudio(128 * 1024, 44100, false)
         val videoOk = rtmpCamera2.prepareVideo(width, height, 30, bitrate, rotation)
 
-        if (audioOk && videoOk) {
+        if (!audioOk || !videoOk) {
+            val msg = "Encoder init failed (audio=$audioOk, video=$videoOk)"
+            statusText.text = "● ENCODER ERR"
+            Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+            return
+        }
+
+        try {
             if (!rtmpCamera2.isOnPreview) {
                 rtmpCamera2.startPreview()
             }
+        } catch (e: Exception) {
+            Toast.makeText(this, "Preview error: ${e.message}", Toast.LENGTH_LONG).show()
+        }
 
-            try {
-                val viewFilter = ViewFilterRender()
-                rtmpCamera2.glInterface.setFilter(viewFilter)
-            } catch (_: Exception) {
-            }
+        try {
+            val viewFilter = ViewFilterRender()
+            rtmpCamera2.glInterface.setFilter(viewFilter)
+        } catch (_: Exception) {
+        }
 
-            if (streamDestinationUrl.isNotEmpty() && !rtmpCamera2.isStreaming) {
-                statusText.text = "● CONNECTING..."
-                rtmpCamera2.startStream(streamDestinationUrl)
-            } else if (streamDestinationUrl.isEmpty()) {
-                Toast.makeText(this, "Missing YouTube Stream Key", Toast.LENGTH_LONG).show()
-            }
-        } else {
-            Toast.makeText(this, "Hardware encoder init failed", Toast.LENGTH_LONG).show()
+        if (streamDestinationUrl.isNotEmpty() && !rtmpCamera2.isStreaming) {
+            statusText.text = "● CONNECTING..."
+            rtmpCamera2.startStream(streamDestinationUrl)
+        } else if (streamDestinationUrl.isEmpty()) {
+            statusText.text = "● NO KEY"
+            Toast.makeText(this, "Missing YouTube Stream Key", Toast.LENGTH_LONG).show()
         }
     }
 
@@ -273,28 +308,54 @@ class LiveStreamActivity : AppCompatActivity(), ConnectChecker, SurfaceHolder.Ca
 
     // --- ConnectChecker callbacks ---
     override fun onConnectionStarted(url: String) {
-        runOnUiThread { statusText.text = "● CONNECTING..." }
+        runOnUiThread {
+            statusText.text = "● CONNECTING..."
+        }
     }
 
     override fun onConnectionSuccess() {
         runOnUiThread {
             statusText.text = "● LIVE ON YOUTUBE"
             statusText.setTextColor(Color.parseColor("#FF5252"))
+            Toast.makeText(this, "Connected to YouTube Live!", Toast.LENGTH_SHORT).show()
         }
     }
 
     override fun onConnectionFailed(reason: String) {
         runOnUiThread {
-            statusText.text = "● FAILED"
+            if (!triedPlainRtmpFallback && streamDestinationUrl.startsWith("rtmps://")) {
+                triedPlainRtmpFallback = true
+                streamDestinationUrl = buildYouTubeStreamUrl(activeStreamKey, useRtmps = false)
+                statusText.text = "● RETRYING RTMP..."
+                Toast.makeText(
+                    this,
+                    "RTMPS failed ($reason). Retrying RTMP...",
+                    Toast.LENGTH_LONG
+                ).show()
+                try {
+                    rtmpCamera2.stopStream()
+                    rtmpCamera2.startStream(streamDestinationUrl)
+                } catch (e: Exception) {
+                    statusText.text = "● FAILED: ${e.message}"
+                }
+                return@runOnUiThread
+            }
+
+            statusText.text = "● FAILED: $reason"
             Toast.makeText(this, "Stream failed: $reason", Toast.LENGTH_LONG).show()
-            rtmpCamera2.stopStream()
+            try {
+                rtmpCamera2.stopStream()
+            } catch (_: Exception) {
+            }
         }
     }
 
     override fun onNewBitrate(bitrate: Long) {}
 
     override fun onDisconnect() {
-        runOnUiThread { statusText.text = "● DISCONNECTED" }
+        runOnUiThread {
+            statusText.text = "● DISCONNECTED"
+        }
     }
 
     override fun onAuthError() {
