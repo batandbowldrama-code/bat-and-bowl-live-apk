@@ -240,7 +240,7 @@ class LiveStreamActivity : AppCompatActivity(), ConnectChecker, SurfaceHolder.Ca
     private fun attachOverlayFilterToGl() {
         try {
             val filter = viewFilterRender ?: ViewFilterRender().also { viewFilterRender = it }
-            filter.setView(overlayWebView)
+            filter.view = overlayWebView
             rtmpCamera2.glInterface.setFilter(filter)
         } catch (_: Exception) {
         }
@@ -248,7 +248,7 @@ class LiveStreamActivity : AppCompatActivity(), ConnectChecker, SurfaceHolder.Ca
 
     private fun refreshOverlayGlFilter() {
         try {
-            viewFilterRender?.setView(overlayWebView)
+            viewFilterRender?.view = overlayWebView
             overlayWebView.invalidate()
         } catch (_: Exception) {
         }
