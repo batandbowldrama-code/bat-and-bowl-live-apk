@@ -11,6 +11,7 @@ import android.view.Gravity
 import android.view.SurfaceHolder
 import android.view.View
 import android.view.WindowManager
+import android.webkit.JavascriptInterface
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -25,6 +26,7 @@ import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import com.pedro.common.ConnectChecker
+import com.pedro.encoder.input.gl.render.filters.ViewFilterRender
 import com.pedro.encoder.input.video.CameraHelper
 import com.pedro.library.rtmp.RtmpCamera2
 import com.pedro.library.view.OpenGlView
@@ -37,19 +39,48 @@ class LiveStreamActivity : AppCompatActivity(), ConnectChecker, SurfaceHolder.Ca
     private lateinit var statusText: TextView
 
     private val mainHandler = Handler(Looper.getMainLooper())
+    private var viewFilterRender: ViewFilterRender? = null
     private var activeStreamKey: String = ""
     private var streamDestinationUrl: String = ""
+    private var selectedDesign: String = "classic"
     private var overlayUrl: String = ""
     private var isSurfaceReady = false
     private var triedPlainRtmpFallback = false
+
+    private val overlaySyncRunnable = object : Runnable {
+        override fun run() {
+            if (::rtmpCamera2.isInitialized && rtmpCamera2.isStreaming) {
+                refreshOverlayGlFilter()
+            }
+            mainHandler.postDelayed(this, 1500L)
+        }
+    }
 
     companion object {
         private const val REQ_PERMISSIONS = 101
         private const val PREFS_NAME = "bbd_live_prefs"
         private const val KEY_SAVED_STREAM = "saved_stream_key"
+        private const val KEY_SELECTED_DESIGN = "selected_overlay_design"
         private const val DEFAULT_FALLBACK_KEY = "8r32-m172-hxcs-tu6x-44cu"
         private const val YOUTUBE_RTMPS_BASE = "rtmps://a.rtmp.youtube.com/live2/"
         private const val YOUTUBE_RTMP_BASE = "rtmp://a.rtmp.youtube.com/live2/"
+    }
+
+    inner class OverlayBridge {
+        @JavascriptInterface
+        fun setSelectedDesign(designName: String) {
+            val normalized = normalizeDesign(designName)
+            if (normalized.isNotEmpty()) {
+                selectedDesign = normalized
+                getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+                    .edit()
+                    .putString(KEY_SELECTED_DESIGN, selectedDesign)
+                    .apply()
+                runOnUiThread {
+                    applySelectedOverlayDesign(overlayWebView, selectedDesign)
+                }
+            }
+        }
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -74,21 +105,31 @@ class LiveStreamActivity : AppCompatActivity(), ConnectChecker, SurfaceHolder.Ca
         }
         streamDestinationUrl = buildYouTubeStreamUrl(activeStreamKey, useRtmps = false)
 
-        val baseOverlayUrl = intent.getStringExtra("OVERLAY_URL")
+        val passedOverlayUrl = intent.getStringExtra("OVERLAY_URL")
             ?: "https://billowing-sun-eabf.batandbowldrama.workers.dev/?overlay=1&match=BBDLIVE"
-        overlayUrl = if (baseOverlayUrl.contains("overlay=1")) {
-            baseOverlayUrl
-        } else if (baseOverlayUrl.contains("?")) {
-            "$baseOverlayUrl&overlay=1"
+
+        val intentDesign = intent.getStringExtra("OVERLAY_DESIGN")
+            ?: intent.getStringExtra("overlayDesign")
+            ?: intent.getStringExtra("design")
+            ?: Regex("[?&](?:design|theme|style)=([^&]+)", RegexOption.IGNORE_CASE)
+                .find(passedOverlayUrl)?.groupValues?.get(1)
+            ?: ""
+
+        selectedDesign = if (intentDesign.isNotBlank()) {
+            val norm = normalizeDesign(intentDesign)
+            prefs.edit().putString(KEY_SELECTED_DESIGN, norm).apply()
+            norm
         } else {
-            "$baseOverlayUrl?overlay=1"
+            prefs.getString(KEY_SELECTED_DESIGN, "classic") ?: "classic"
         }
+
+        overlayUrl = buildOverlayUrlWithDesign(passedOverlayUrl, selectedDesign)
 
         val rootLayout = FrameLayout(this).apply {
             setBackgroundColor(Color.BLACK)
         }
 
-        // 1. Bottom Layer: OpenGlView for live Camera2 preview & encoding
+        // 1. Bottom Layer: OpenGlView for live Camera2 preview & GL compositing
         openGlView = OpenGlView(this).apply {
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
@@ -97,29 +138,31 @@ class LiveStreamActivity : AppCompatActivity(), ConnectChecker, SurfaceHolder.Ca
         }
         rootLayout.addView(openGlView)
 
-        // 2. Middle Layer: Transparent WebView loading your live overlay URL
+        // 2. Middle Layer: Transparent WebView captured by ViewFilterRender into the RTMP stream
         overlayWebView = WebView(this).apply {
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT
             )
             setBackgroundColor(Color.TRANSPARENT)
-            setLayerType(View.LAYER_TYPE_HARDWARE, null)
+            setLayerType(View.LAYER_TYPE_SOFTWARE, null)
             settings.javaScriptEnabled = true
             settings.domStorageEnabled = true
             settings.cacheMode = WebSettings.LOAD_NO_CACHE
             settings.mediaPlaybackRequiresUserGesture = false
+            addJavascriptInterface(OverlayBridge(), "BBDLiveBridge")
             webViewClient = object : WebViewClient() {
                 override fun onPageFinished(view: WebView?, url: String?) {
                     super.onPageFinished(view, url)
-                    applyOverlayTabChromeFilter(view)
+                    applySelectedOverlayDesign(view, selectedDesign)
+                    refreshOverlayGlFilter()
                 }
             }
             loadUrl(overlayUrl)
         }
         rootLayout.addView(overlayWebView)
 
-        // 3. Top Layer: Live status & camera controls
+        // 3. Top Layer: Live status & camera controls (outside the GL filter so controls aren't broadcast)
         val topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -194,71 +237,123 @@ class LiveStreamActivity : AppCompatActivity(), ConnectChecker, SurfaceHolder.Ca
         }
     }
 
-    private fun applyOverlayTabChromeFilter(view: WebView?) {
+    private fun attachOverlayFilterToGl() {
+        try {
+            val filter = viewFilterRender ?: ViewFilterRender().also { viewFilterRender = it }
+            filter.setView(overlayWebView)
+            rtmpCamera2.glInterface.setFilter(filter)
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun refreshOverlayGlFilter() {
+        try {
+            viewFilterRender?.setView(overlayWebView)
+            overlayWebView.invalidate()
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun normalizeDesign(raw: String): String {
+        val cleaned = raw.trim().lowercase()
+        return when {
+            cleaned.contains("design 1") || cleaned == "design1" || cleaned == "1" || cleaned.contains("cyber") -> "design1"
+            cleaned.contains("design 2") || cleaned == "design2" || cleaned == "2" || cleaned.contains("glass") -> "design2"
+            cleaned.contains("design 3") || cleaned == "design3" || cleaned == "3" || cleaned.contains("future") -> "design3"
+            else -> "classic"
+        }
+    }
+
+    private fun buildOverlayUrlWithDesign(baseUrl: String, design: String): String {
+        val withoutDesign = baseUrl
+            .replace(Regex("([?&])(?:design|theme|style)=[^&]*", RegexOption.IGNORE_CASE), "$1")
+            .replace("?&", "?")
+            .replace("&&", "&")
+            .trimEnd('&', '?')
+
+        val withOverlayParam = if (withoutDesign.contains("overlay=1")) {
+            withoutDesign
+        } else if (withoutDesign.contains("?")) {
+            "$withoutDesign&overlay=1"
+        } else {
+            "$withoutDesign?overlay=1"
+        }
+
+        val sep = if (withOverlayParam.contains("?")) "&" else "?"
+        return "$withOverlayParam${sep}design=$design"
+    }
+
+    private fun applySelectedOverlayDesign(view: WebView?, design: String) {
+        val safeDesign = normalizeDesign(design)
         val js = """
             (function() {
-                if (window.__bbdOverlayTabFilterInstalled) {
-                    if (window.__bbdRunOverlayTabFilter) window.__bbdRunOverlayTabFilter();
-                    return;
-                }
-                window.__bbdOverlayTabFilterInstalled = true;
+                var activeDesign = "$safeDesign";
+                window.__bbdSelectedDesign = activeDesign;
+                document.documentElement.setAttribute('data-overlay-design', activeDesign);
+                document.body.setAttribute('data-overlay-design', activeDesign);
+                document.documentElement.style.setProperty('background', 'transparent', 'important');
+                document.documentElement.style.setProperty('background-color', 'transparent', 'important');
+                document.body.style.setProperty('background', 'transparent', 'important');
+                document.body.style.setProperty('background-color', 'transparent', 'important');
+                document.body.style.setProperty('overflow', 'hidden', 'important');
 
-                window.__bbdRunOverlayTabFilter = function() {
-                    document.documentElement.style.setProperty('background', 'transparent', 'important');
-                    document.documentElement.style.setProperty('background-color', 'transparent', 'important');
-                    document.body.style.setProperty('background', 'transparent', 'important');
-                    document.body.style.setProperty('background-color', 'transparent', 'important');
-                    document.body.style.setProperty('overflow', 'hidden', 'important');
+                var designLabels = {
+                    'classic': ['classic'],
+                    'design1': ['design 1', 'design1'],
+                    'design2': ['design 2', 'design2'],
+                    'design3': ['design 3', 'design3']
+                };
+                var targets = designLabels[activeDesign] || ['classic'];
+                document.querySelectorAll('button, [role="tab"], .design-btn, .theme-btn').forEach(function(btn) {
+                    var txt = (btn.innerText || '').trim().toLowerCase();
+                    if (targets.indexOf(txt) !== -1 && btn.getAttribute('aria-selected') !== 'true') {
+                        try { btn.click(); } catch (e) {}
+                    }
+                });
 
-                    var hiddenPhrases = [
-                        'LIVE OVERLAY DESIGN',
-                        'YOUTUBE LIVE STREAM',
-                        'STRIKER',
-                        'NON-STRIKER',
-                        'Change Batter',
-                        'WICKET',
-                        'NO BALL',
-                        'WIDE'
-                    ];
+                var tabNames = ['Scorer', 'Overlay', 'Squad', 'Scorecard', 'Career'];
+                document.querySelectorAll('button, a, [role="tab"]').forEach(function(el) {
+                    var txt = (el.innerText || '').trim();
+                    if (tabNames.indexOf(txt) !== -1) {
+                        var nav = el.closest('nav, header, [class*="tab"], [class*="nav"]');
+                        (nav || el).style.setProperty('display', 'none', 'important');
+                    }
+                });
 
-                    var tabNames = ['Scorer', 'Overlay', 'Squad', 'Scorecard', 'Career'];
-                    document.querySelectorAll('button, a, [role="tab"]').forEach(function(el) {
-                        var txt = (el.innerText || '').trim();
-                        if (tabNames.indexOf(txt) !== -1) {
-                            var bar = el.closest('nav, header, [class*="tab"], [class*="nav"]');
-                            if (bar) {
-                                bar.style.setProperty('display', 'none', 'important');
-                            } else {
+                var hidePhrases = [
+                    'LIVE OVERLAY DESIGN',
+                    'YOUTUBE LIVE STREAM',
+                    'STRIKER',
+                    'NON-STRIKER',
+                    'Change Batter',
+                    'WICKET',
+                    'NO BALL',
+                    'WIDE',
+                    'SWIPE OR TAP TO SWAP',
+                    '+ Squad / Player'
+                ];
+
+                document.querySelectorAll('div, section, header, nav, footer').forEach(function(el) {
+                    var t = (el.innerText || '');
+                    for (var i = 0; i < hidePhrases.length; i++) {
+                        if (t.indexOf(hidePhrases[i]) !== -1) {
+                            var rect = el.getBoundingClientRect();
+                            if (rect.height > 80 || hidePhrases[i] === 'LIVE OVERLAY DESIGN' || hidePhrases[i] === 'YOUTUBE LIVE STREAM') {
                                 el.style.setProperty('display', 'none', 'important');
                             }
+                            break;
                         }
-                    });
-
-                    document.querySelectorAll('div, section, header, nav, footer').forEach(function(el) {
-                        var txt = (el.innerText || '');
-                        for (var i = 0; i < hiddenPhrases.length; i++) {
-                            if (txt.indexOf(hiddenPhrases[i]) !== -1) {
-                                var rect = el.getBoundingClientRect();
-                                if (rect.height > 70 || hiddenPhrases[i] === 'LIVE OVERLAY DESIGN' || hiddenPhrases[i] === 'YOUTUBE LIVE STREAM') {
-                                    el.style.setProperty('display', 'none', 'important');
-                                }
-                            }
-                        }
-                    });
-                };
-
-                window.__bbdRunOverlayTabFilter();
-                var obs = new MutationObserver(function() {
-                    window.__bbdRunOverlayTabFilter();
+                    }
                 });
-                obs.observe(document.body, { childList: true, subtree: true });
             })();
         """.trimIndent()
 
         listOf(0L, 400L, 1200L, 2500L).forEach { delay ->
             mainHandler.postDelayed({
                 try {
-                    view?.evaluateJavascript(js, null)
+                    view?.evaluateJavascript(js) {
+                        refreshOverlayGlFilter()
+                    }
                 } catch (_: Exception) {
                 }
             }, delay)
@@ -307,6 +402,7 @@ class LiveStreamActivity : AppCompatActivity(), ConnectChecker, SurfaceHolder.Ca
 
     override fun surfaceDestroyed(holder: SurfaceHolder) {
         isSurfaceReady = false
+        mainHandler.removeCallbacks(overlaySyncRunnable)
         try {
             if (rtmpCamera2.isStreaming) rtmpCamera2.stopStream()
             if (rtmpCamera2.isOnPreview) rtmpCamera2.stopPreview()
@@ -333,10 +429,15 @@ class LiveStreamActivity : AppCompatActivity(), ConnectChecker, SurfaceHolder.Ca
             rtmpCamera2.startPreview()
         }
 
+        attachOverlayFilterToGl()
+
         mainHandler.postDelayed({
             if (isSurfaceReady && streamDestinationUrl.isNotEmpty() && !rtmpCamera2.isStreaming) {
+                refreshOverlayGlFilter()
                 statusText.text = "● CONNECTING..."
                 rtmpCamera2.startStream(streamDestinationUrl)
+                mainHandler.removeCallbacks(overlaySyncRunnable)
+                mainHandler.postDelayed(overlaySyncRunnable, 1500L)
             }
         }, 600L)
     }
@@ -365,6 +466,7 @@ class LiveStreamActivity : AppCompatActivity(), ConnectChecker, SurfaceHolder.Ca
         runOnUiThread {
             statusText.text = "● LIVE ON YOUTUBE"
             statusText.setTextColor(Color.parseColor("#FF5252"))
+            refreshOverlayGlFilter()
         }
     }
 
