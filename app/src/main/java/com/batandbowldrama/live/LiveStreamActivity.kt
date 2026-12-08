@@ -97,7 +97,7 @@ class LiveStreamActivity : AppCompatActivity(), ConnectChecker, SurfaceHolder.Ca
         }
         rootLayout.addView(openGlView)
 
-        // 2. Middle Layer: Transparent WebView showing only the scoreboard overlay
+        // 2. Middle Layer: Transparent WebView loading your live overlay URL
         overlayWebView = WebView(this).apply {
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
@@ -112,7 +112,7 @@ class LiveStreamActivity : AppCompatActivity(), ConnectChecker, SurfaceHolder.Ca
             webViewClient = object : WebViewClient() {
                 override fun onPageFinished(view: WebView?, url: String?) {
                     super.onPageFinished(view, url)
-                    installStrictOverlayMode(view)
+                    applyOverlayTabChromeFilter(view)
                 }
             }
             loadUrl(overlayUrl)
@@ -194,98 +194,68 @@ class LiveStreamActivity : AppCompatActivity(), ConnectChecker, SurfaceHolder.Ca
         }
     }
 
-    private fun installStrictOverlayMode(view: WebView?) {
+    private fun applyOverlayTabChromeFilter(view: WebView?) {
         val js = """
             (function() {
-                if (window.__bbdStrictOverlayInstalled) {
-                    if (window.__bbdApplyOverlayFilter) window.__bbdApplyOverlayFilter();
+                if (window.__bbdOverlayTabFilterInstalled) {
+                    if (window.__bbdRunOverlayTabFilter) window.__bbdRunOverlayTabFilter();
                     return;
                 }
-                window.__bbdStrictOverlayInstalled = true;
+                window.__bbdOverlayTabFilterInstalled = true;
 
-                window.__bbdApplyOverlayFilter = function() {
+                window.__bbdRunOverlayTabFilter = function() {
                     document.documentElement.style.setProperty('background', 'transparent', 'important');
                     document.documentElement.style.setProperty('background-color', 'transparent', 'important');
                     document.body.style.setProperty('background', 'transparent', 'important');
                     document.body.style.setProperty('background-color', 'transparent', 'important');
                     document.body.style.setProperty('overflow', 'hidden', 'important');
 
-                    // Hide navigation tabs / bars explicitly
-                    var tabLabels = ['Scorer', 'Overlay', 'Squad', 'Scorecard', 'Career', 'Cleap', 'Setting'];
+                    var hiddenPhrases = [
+                        'LIVE OVERLAY DESIGN',
+                        'YOUTUBE LIVE STREAM',
+                        'STRIKER',
+                        'NON-STRIKER',
+                        'Change Batter',
+                        'WICKET',
+                        'NO BALL',
+                        'WIDE'
+                    ];
+
+                    var tabNames = ['Scorer', 'Overlay', 'Squad', 'Scorecard', 'Career'];
                     document.querySelectorAll('button, a, [role="tab"]').forEach(function(el) {
-                        var label = (el.innerText || '').trim();
-                        if (tabLabels.indexOf(label) !== -1) {
-                            var row = el.closest('nav, header, [class*="tab"], [class*="nav"]') || el;
-                            row.style.setProperty('display', 'none', 'important');
+                        var txt = (el.innerText || '').trim();
+                        if (tabNames.indexOf(txt) !== -1) {
+                            var bar = el.closest('nav, header, [class*="tab"], [class*="nav"]');
+                            if (bar) {
+                                bar.style.setProperty('display', 'none', 'important');
+                            } else {
+                                el.style.setProperty('display', 'none', 'important');
+                            }
                         }
                     });
 
-                    var scoreboard = document.querySelector(
-                        '#overlayPreview, #scorebug, #scoreboard, .scorebug, .scoreboard, .overlay-preview, .live-overlay, [data-overlay="true"]'
-                    );
-
-                    if (!scoreboard) {
-                        var candidates = Array.from(document.querySelectorAll('div, section'));
-                        scoreboard = candidates.find(function(el) {
-                            var t = (el.innerText || '').trim();
-                            return t.length > 0 && t.length < 320 && /\d+\s*-\s*\d+/.test(t) &&
-                                t.indexOf('LIVE OVERLAY DESIGN') === -1 &&
-                                t.indexOf('Scorer') === -1;
-                        }) || null;
-                    }
-
-                    if (!scoreboard) return;
-
-                    var keepSet = new Set();
-                    var cur = scoreboard;
-                    while (cur && cur !== document.body && cur !== document.documentElement) {
-                        keepSet.add(cur);
-                        cur = cur.parentElement;
-                    }
-
-                    Array.from(document.body.children).forEach(function(child) {
-                        if (!keepSet.has(child)) {
-                            child.style.setProperty('display', 'none', 'important');
-                        }
-                    });
-
-                    cur = scoreboard;
-                    while (cur && cur !== document.body && cur !== document.documentElement) {
-                        cur.style.setProperty('background', 'transparent', 'important');
-                        cur.style.setProperty('background-color', 'transparent', 'important');
-                        cur.style.setProperty('box-shadow', 'none', 'important');
-                        cur.style.setProperty('border', 'none', 'important');
-                        var parent = cur.parentElement;
-                        if (parent) {
-                            Array.from(parent.children).forEach(function(sibling) {
-                                if (sibling !== cur) {
-                                    sibling.style.setProperty('display', 'none', 'important');
+                    document.querySelectorAll('div, section, header, nav, footer').forEach(function(el) {
+                        var txt = (el.innerText || '');
+                        for (var i = 0; i < hiddenPhrases.length; i++) {
+                            if (txt.indexOf(hiddenPhrases[i]) !== -1) {
+                                var rect = el.getBoundingClientRect();
+                                if (rect.height > 70 || hiddenPhrases[i] === 'LIVE OVERLAY DESIGN' || hiddenPhrases[i] === 'YOUTUBE LIVE STREAM') {
+                                    el.style.setProperty('display', 'none', 'important');
                                 }
-                            });
+                            }
                         }
-                        cur = parent;
-                    }
-
-                    scoreboard.style.setProperty('display', 'block', 'important');
-                    scoreboard.style.setProperty('visibility', 'visible', 'important');
-                    scoreboard.style.setProperty('opacity', '1', 'important');
-                    scoreboard.style.setProperty('position', 'fixed', 'important');
-                    scoreboard.style.setProperty('left', '50%', 'important');
-                    scoreboard.style.setProperty('bottom', '28px', 'important');
-                    scoreboard.style.setProperty('transform', 'translateX(-50%)', 'important');
-                    scoreboard.style.setProperty('z-index', '99999', 'important');
+                    });
                 };
 
-                window.__bbdApplyOverlayFilter();
-
-                var observer = new MutationObserver(function() {
-                    window.__bbdApplyOverlayFilter();
+                window.__bbdRunOverlayTabFilter();
+                var obs = new MutationObserver(function() {
+                    window.__bbdRunOverlayTabFilter();
                 });
-                observer.observe(document.body, { childList: true, subtree: true });
+                obs.observe(document.body, { childList: true, subtree: true });
             })();
         """.trimIndent()
 
-        listOf(0L, 500L, 1500L, 3000L).forEach { delay ->
+        listOf(0L, 400L, 1200L, 2500L).forEach { delay ->
             mainHandler.postDelayed({
                 try {
                     view?.evaluateJavascript(js, null)
